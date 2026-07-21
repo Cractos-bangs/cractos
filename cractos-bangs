@@ -1,0 +1,124 @@
+const express = require('express');
+const cookieParser = require('cookie-parser');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(express.json());
+app.use(cookieParser());
+app.use(express.static(path.join(__dirname, 'public')));
+
+// --- "Database" ---
+// In a real app: use a real database (Postgres, etc). This is in-memory,
+// so all accounts disappear when the server restarts. Good enough for
+// local testing.
+const users = new Map(); // email -> { passwordHash, createdAt }
+
+// --- Sessions ---
+// In a real app: use Redis or a database so sessions survive restarts.
+const sessions = new Map(); // sessionId -> { email, createdAt }
+
+const SESSION_COOKIE_NAME = 'session_id';
+const SESSION_MAX_AGE_MS = 1000 * 60 * 60; // 1 hour
+
+function createSession(email) {
+  const sessionId = crypto.randomBytes(32).toString('hex');
+  sessions.set(sessionId, { email, createdAt: Date.now() });
+  return sessionId;
+}
+
+function getSession(sessionId) {
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  if (Date.now() - session.createdAt > SESSION_MAX_AGE_MS) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  return session;
+}
+
+function setSessionCookie(res, sessionId) {
+  res.cookie(SESSION_COOKIE_NAME, sessionId, {
+    httpOnly: true,     // JS on the page can't read this cookie
+    secure: process.env.NODE_ENV === 'production', // HTTPS only in prod
+    sameSite: 'strict', // blocks cross-site request forgery
+    maxAge: SESSION_MAX_AGE_MS
+  });
+}
+
+function requireAuth(req, res, next) {
+  const sessionId = req.cookies[SESSION_COOKIE_NAME];
+  const session = sessionId ? getSession(sessionId) : null;
+  if (!session) return res.status(401).json({ error: 'Not authenticated' });
+  req.userEmail = session.email;
+  next();
+}
+
+// --- Routes ---
+
+app.post('/api/signup', async (req, res) => {
+  const { email, password } = req.body || {};
+
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'Enter a valid email address.' });
+  }
+  if (!password || password.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+  if (users.has(email.toLowerCase())) {
+    return res.status(409).json({ error: 'An account with that email already exists.' });
+  }
+
+  // Never store plain-text passwords — hash with bcrypt before saving.
+  const passwordHash = await bcrypt.hash(password, 10);
+  users.set(email.toLowerCase(), { passwordHash, createdAt: Date.now() });
+
+  res.json({ ok: true });
+});
+
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  const user = email ? users.get(email.toLowerCase()) : null;
+
+  if (!user) {
+    return res.status(401).json({ error: 'Incorrect email or password.' });
+  }
+
+  const passwordMatches = await bcrypt.compare(password || '', user.passwordHash);
+  if (!passwordMatches) {
+    return res.status(401).json({ error: 'Incorrect email or password.' });
+  }
+
+  const sessionId = createSession(email.toLowerCase());
+  setSessionCookie(res, sessionId);
+
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  const sessionId = req.cookies[SESSION_COOKIE_NAME];
+  if (sessionId) sessions.delete(sessionId);
+  res.clearCookie(SESSION_COOKIE_NAME);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', (req, res) => {
+  const sessionId = req.cookies[SESSION_COOKIE_NAME];
+  const session = sessionId ? getSession(sessionId) : null;
+  if (!session) return res.status(401).json({ error: 'Not authenticated' });
+  res.json({ email: session.email });
+});
+
+app.get('/api/dashboard-data', requireAuth, (req, res) => {
+  res.json({
+    message: `Welcome back, ${req.userEmail}.`,
+    secret: 'This content only loads with a valid session cookie.'
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Cractos server running at http://localhost:${PORT}`);
+});
